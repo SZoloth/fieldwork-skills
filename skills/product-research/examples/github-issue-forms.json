@@ -1,0 +1,57 @@
+{
+  "company": "GitHub",
+  "question": "Should an open-source maintainer pilot an issue form to collect reproducible bug reports?",
+  "sources": [
+    {
+      "id": "github",
+      "title": "GitHub Docs — form schema and field validation",
+      "url": "https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/syntax-for-githubs-form-schema",
+      "observed": "2026-11-21"
+    },
+    {
+      "id": "pandas",
+      "title": "pandas — bug report form at a fixed revision",
+      "url": "https://github.com/pandas-dev/pandas/blob/05d576572ab609c09a91504b2fa426c1674da2a5/.github/ISSUE_TEMPLATE/bug_report.yaml",
+      "observed": "2026-11-21"
+    },
+    {
+      "id": "gitlab",
+      "title": "GitLab Docs — description templates",
+      "url": "https://docs.gitlab.com/user/project/description_templates/",
+      "observed": "2026-11-21"
+    }
+  ],
+  "findings": [
+    {
+      "kind": "Observation",
+      "text": "In public repositories, GitHub can require a contributor to fill in a text area before submitting an issue form. A maintainer can use that field to ask for a code example.",
+      "sources": [
+        "github"
+      ]
+    },
+    {
+      "kind": "Observation",
+      "text": "The pandas project requires a reproducible example, expected behavior and installed version details in its bug report form. Its instructions say maintainers generally close reports that lack a reproducible example until one is supplied.",
+      "sources": [
+        "pandas"
+      ]
+    },
+    {
+      "kind": "Observation",
+      "text": "GitLab documents a different way to prompt reporters: a maintainer commits a Markdown description template and contributors can select it when opening an issue.",
+      "sources": [
+        "gitlab"
+      ]
+    },
+    {
+      "kind": "Inference",
+      "text": "Pilot a required example field if maintainers repeatedly have to ask for missing code. The pandas form shows that one project uses this approach. These sources do not measure whether the field reduces follow-up, whether reporters abandon it, or how common the problem is.",
+      "sources": [
+        "pandas",
+        "github",
+        "gitlab"
+      ]
+    }
+  ],
+  "next_test": "In a consenting project, compare 20 consecutive bug reports before and after introducing the field. Count reports a maintainer can reproduce without asking for more information. Check for placeholder answers; if reproducibility does not improve, revise the prompt before expanding the form. Track started versus submitted reports only if that measurement is available."
+}
