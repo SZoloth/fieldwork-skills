@@ -2,7 +2,7 @@
 
 - **finish** carries an agreed task through verification at its destination.
 - **product-research** takes a company name, gathers public company and customer evidence, compares alternatives, and writes a sourced product and market dossier.
-- **better** improves a new prompt or revisits ongoing work using expert practice, primary evidence, concrete methods, independent checks and lessons from other fields.
+- **better** improves a new prompt or revisits ongoing work using expert practice, primary evidence, concrete methods, independent checks and lessons from other fields. For plans, it also asks what a 10x version would take.
 
 ## Install in one project
 
@@ -46,7 +46,7 @@ The agent opens sources and researches the company, pricing, Reddit and forum di
 
 Try `/better Help me figure out why people abandon checkout`. You get a sharper research prompt and a way to check the answer. If you already have an investigation underway, try `/better We only looked at completed orders`. The agent revises the brief and follows it within the scope you approved.
 
-This edition builds on Josh’s original idea. Sam added the cross-field research step and guidance for choosing methods and checks. The skill uses its own wording and works on its own. [Josh’s original /better](https://gist.github.com/joshp123/a1443d30fa1b7c577e74882895cea61b).
+This edition builds on Josh’s original idea. Sam added the cross-field research step, guidance for choosing methods and checks, and a 10x question adapted from Addy Osmani’s essay “Your Ambition is your Agent’s Bottleneck.” The skill uses its own wording and works on its own. [Josh’s original /better](https://gist.github.com/joshp123/a1443d30fa1b7c577e74882895cea61b).
 
 ## License
 
