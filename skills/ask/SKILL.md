@@ -59,7 +59,7 @@ To keep personal data about other people on one provider, pin it with `--via cla
 
 ## Spend
 
-Only OpenRouter is metered. Once today's spend reaches the approved amount (`ASK_OPENROUTER_DAILY_USD`, default $10), the call stops with "ask the user". Ask the user in chat. Rerun with `--approve-spend` only after they say yes. Each approval opens another block of the same size. At a terminal, `ask` prompts instead.
+Only OpenRouter is metered. Once today's spend reaches the approved amount (`ASK_OPENROUTER_DAILY_USD`, default $10), the call stops with "ask the user". Ask the user in chat. Rerun with `--approve-spend` only after they say yes. Each approval opens another block of the same size. At a terminal, `ask` prompts instead. If an OpenRouter call fails or times out and its cost is unknown, `ask` counts the rest of today's block as spent, so the next paid call needs approval.
 
 Agy runs with `useG1Credits` off, so past its plan quota it fails and the chain moves on. It never buys AI credits.
 
