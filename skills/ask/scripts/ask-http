@@ -1,0 +1,258 @@
+#!/usr/bin/env -S python3 -I
+"""ask-http <nvidia|openrouter|anthropic|openai|ollama> <model[@effort]>: one chat call over HTTP for `ask`.
+
+Reads the prompt on stdin and the key from the provider's *_API_KEY environment variable.
+Prints the answer on stdout. For OpenRouter it also prints "ask-http cost: <usd>" and
+"ask-http model: <served model>" on stderr so `ask` can enforce its daily step and log
+which model answered. Errors go to stderr in the words ask's limit check looks for, and exit 1.
+ollama talks to a local daemon on loopback only (ASK_OLLAMA_HOST, default 127.0.0.1:11434).
+"""
+import ipaddress, json, os, sys, urllib.error, urllib.parse, urllib.request
+
+OLLAMA_HOST = os.environ.get("ASK_OLLAMA_HOST", "127.0.0.1:11434")
+
+PROVIDERS = {
+    "nvidia": ("https://integrate.api.nvidia.com/v1/chat/completions", "NVIDIA_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"),
+    "anthropic": ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY"),
+    "openai": ("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"),
+    # Local Ollama daemon, loopback only.
+    "ollama": (f"http://{OLLAMA_HOST}/api/chat", None),
+}
+SYSTEM = "You are a precise assistant. Follow the output format exactly."
+MAX_TOKENS = int(os.environ.get("ASK_HTTP_MAX_TOKENS", "4096"))
+# Claude's adaptive thinking shares max_tokens with the answer, so it gets more room.
+ANTHROPIC_MAX_TOKENS = int(os.environ.get("ASK_HTTP_MAX_TOKENS", "16000"))
+TIMEOUT = int(os.environ.get("ASK_HTTP_TIMEOUT", "300"))
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so provider API keys are never forwarded to another host."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({msg})", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({msg})", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirectHandler)
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
+urllib.request.install_opener(OPENER)
+
+
+def validate_loopback_url(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or parsed.username or parsed.password:
+        raise ValueError(f"local provider URL must be plain loopback http: {url}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"local provider URL missing host: {url}")
+    _ = parsed.port  # validates numeric port if present
+    if host == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise ValueError(f"local provider host must be loopback, got {host!r}")
+
+
+def request(provider, model, effort, key, prompt):
+    url, _ = PROVIDERS[provider]
+    headers = {"Content-Type": "application/json"}
+    if provider == "ollama":
+        validate_loopback_url(url)
+        body = {
+            "model": model,
+            "stream": False,
+            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+            "options": {"num_ctx": int(os.environ.get("ASK_OLLAMA_NUM_CTX", "16384"))},
+        }
+        # @low or @off disables hidden thinking, which is much faster on models that think by default.
+        if effort in ("low", "off", "none"):
+            body["think"] = False
+        elif effort in ("medium", "high"):
+            body["think"] = True
+        return urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    if provider == "anthropic":
+        headers |= {"x-api-key": key, "anthropic-version": "2026-10-21",
+                    "anthropic-beta": "server-side-fallback-2026-07-01"}
+        body = {"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "system": SYSTEM,
+                "messages": [{"role": "user", "content": prompt}],
+                # A safety decline reruns on Anthropic's chosen fallback model in the same call.
+                "fallbacks": "default"}
+        if effort:
+            body["output_config"] = {"effort": effort}
+        return urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    headers["Authorization"] = f"Bearer {key}"
+    body = {"model": model, "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
+    if provider == "openai":
+        body["max_completion_tokens"] = MAX_TOKENS
+        if effort:
+            body["reasoning_effort"] = effort
+    else:
+        body["max_tokens"] = MAX_TOKENS
+    if provider == "openrouter":
+        body["usage"] = {"include": True}
+        body["provider"] = {"data_collection": "deny"}
+        # Reasoning models can spend the whole budget thinking and return no answer.
+        body["reasoning"] = {"max_tokens": MAX_TOKENS // 2}
+    return urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+
+
+def http_error(provider, e):
+    if 300 <= e.code < 400:
+        return f"ask-http: HTTP {e.code} redirect refused from {provider}"
+    try:
+        err = json.loads(e.read() or b"{}").get("error") or {}
+    except (ValueError, AttributeError):
+        err = {}
+    if not isinstance(err, dict):
+        err = {}
+    kind = f"{err.get('type', '')} {err.get('code', '')}"
+    if e.code == 402 or "billing" in kind or "insufficient_quota" in kind:
+        return f"ask-http: quota: {provider} credit used up ({e.code} {kind.strip()})"
+    if e.code == 429:
+        retry = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+        hint = f" Resets in {int(float(retry))}s" if retry.replace(".", "", 1).isdigit() else ""
+        return f"ask-http: rate limit (429).{hint}"
+    return f"ask-http: HTTP {e.code} from {provider} {kind.strip()}"
+
+
+def answer(provider, data):
+    """(text, why_not): why_not is set when the reply isn't a whole answer."""
+    if not isinstance(data, dict):
+        return "", "had non-object payload"
+    if provider == "ollama":
+        msg = data.get("message")
+        if msg is not None and not isinstance(msg, dict):
+            return "", "had malformed message payload"
+        raw_content = msg.get("content") if isinstance(msg, dict) else None
+        if raw_content is not None and not isinstance(raw_content, str):
+            return "", "had non-string message content"
+        text = (raw_content or "").strip()
+        done = data.get("done")
+        reason = data.get("done_reason")
+        if done is not True:
+            return "", f"was incomplete (done: {done}, done_reason: {reason})"
+        if not text:
+            return "", f"was empty (done_reason: {reason})"
+        if reason == "length":
+            return "", "was cut off at num_predict (done_reason: length)"
+        if reason != "stop":
+            return "", f"was incomplete (done_reason: {reason})"
+        return text, None
+    if provider == "anthropic":
+        content = data.get("content")
+        if content is None:
+            content = []
+        elif not isinstance(content, list):
+            return "", "had malformed content payload"
+        parts = []
+        for b in content:
+            if not isinstance(b, dict):
+                return "", "had malformed content block"
+            if b.get("type") == "text":
+                t = b.get("text", "")
+                if not isinstance(t, str):
+                    return "", "had non-string text block"
+                parts.append(t)
+        text = "".join(parts).strip()
+        stop = data.get("stop_reason")
+        if stop == "max_tokens":
+            return "", "was cut off at max_tokens (stop: max_tokens)"
+        if stop == "refusal":
+            return "", "declined (stop: refusal)"
+        if stop not in ("end_turn", "stop_sequence"):
+            return "", f"was incomplete (stop: {stop})"
+        return text, None if text else f"was empty (stop: {stop})"
+    choices = data.get("choices")
+    if choices is None:
+        return "", "was empty (finish: no choices)"
+    if not isinstance(choices, list):
+        return "", "had malformed choices payload"
+    if not choices:
+        return "", "was empty (finish: no choices)"
+    choice0 = choices[0]
+    if not isinstance(choice0, dict):
+        return "", "had malformed choice entry"
+    msg = choice0.get("message")
+    if msg is not None and not isinstance(msg, dict):
+        return "", "had malformed message payload"
+    raw_content = msg.get("content") if isinstance(msg, dict) else None
+    if raw_content is not None and not isinstance(raw_content, str):
+        return "", "had non-string message content"
+    text = (raw_content or "").strip()
+    reason = choice0.get("finish_reason")
+    if not text:
+        return "", f"was empty (finish: {reason})"
+    if reason == "length":
+        return "", "was cut off at max_tokens (finish: length)"
+    if reason == "content_filter":
+        return "", "was filtered (finish: content_filter)"
+    if reason != "stop":
+        return "", f"was incomplete (finish: {reason})"
+    return text, None
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] not in PROVIDERS:
+        print(f"usage: ask-http <{'|'.join(PROVIDERS)}> <model[@effort]>", file=sys.stderr)
+        return 2
+    provider, spec = argv
+    model, _, effort = spec.partition("@")
+    key_name = PROVIDERS[provider][1]
+    if provider == "ollama":
+        try:
+            validate_loopback_url(PROVIDERS[provider][0])
+        except ValueError as e:
+            print(f"ask-http: {e}", file=sys.stderr)
+            return 1
+    if key_name is None:
+        key = "ollama"
+    else:
+        key = os.environ.get(key_name)
+        if not key:
+            print(f"ask-http: {key_name} not set", file=sys.stderr)
+            return 1
+    urllib.request.install_opener(LOCAL_OPENER if provider == "ollama" else OPENER)
+    try:
+        with urllib.request.urlopen(request(provider, model, effort, key, sys.stdin.read()), timeout=TIMEOUT) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        if provider == "openrouter" and e.code < 500:
+            # Refused before any generation (bad key, no credit, rate limit): nothing billed.
+            print("ask-http cost: 0.000000", file=sys.stderr)
+        print(http_error(provider, e), file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        if provider == "openrouter" and not isinstance(e, ValueError):
+            # The request may have been billed with no answer to say what it cost.
+            print("ask-http cost: unknown", file=sys.stderr)
+        print(f"ask-http: {provider} request failed: {type(e).__name__}", file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print(f"ask-http: answer from {provider} had non-object JSON payload", file=sys.stderr)
+        return 1
+    usage = data.get("usage")
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    if provider == "openrouter":
+        known = isinstance(cost, (int, float)) and not isinstance(cost, bool)
+        print(f"ask-http cost: {cost:.6f}" if known else "ask-http cost: unknown", file=sys.stderr)
+    served = data.get("model")
+    if provider == "openrouter" and isinstance(served, str) and served.strip():
+        print(f"ask-http model: {served.strip()}", file=sys.stderr)
+    text, why_not = answer(provider, data)
+    if why_not:
+        print(f"ask-http: answer from {provider} {why_not}", file=sys.stderr)
+        return 1
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

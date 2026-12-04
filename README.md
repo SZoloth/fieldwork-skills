@@ -2,6 +2,7 @@
 
 - **finish** carries an agreed task through verification at its destination.
 - **product-research** takes a company name, gathers public company and customer evidence, compares alternatives, and writes a sourced product and market dossier.
+- **ask** sends a bounded prompt, a pile of files or a long log to another model, with a fallback chain, a tool mode and a spend gate, so you don't read it all into your own context.
 - **better** improves a new prompt or revisits ongoing work using expert practice, primary evidence, concrete methods, independent checks and lessons from other fields. For plans, it also asks what a 10x version would take.
 
 ## Install in one project
@@ -15,17 +16,17 @@ project=/path/to/your/project
   test -d "$project"
   dest="$project/.agents/skills"
   mkdir -p "$dest"
-  for skill in finish product-research better; do
+  for skill in finish product-research better ask; do
     if [ -e "$dest/$skill" ] || [ -L "$dest/$skill" ]; then
       echo "Already exists: $dest/$skill" >&2
       exit 1
     fi
   done
-  cp -R skills/finish skills/product-research skills/better "$dest/"
+  cp -R skills/finish skills/product-research skills/better skills/ask "$dest/"
 )
 ```
 
-Start a fresh session in that project. In Codex use `$finish`, `$product-research`, or `$better`. In Claude Code use the same names with a slash, such as `/finish`.
+Start a fresh session in that project. In Codex use `$finish`, `$product-research`, `$better`, or `$ask`. In Claude Code use the same names with a slash, such as `/finish`.
 
 - **Finish:** “Use finish to deploy the approved change to staging. You have approval to merge this PR and deploy there. Verify the changed behavior at the staging URL.” The skill carries that approval through recoverable failures. A change to the target needs a decision from you.
 - **Product research:** “Use product-research on Obsidian.” The agent identifies the product, collects evidence, researches unresolved channels and writes the report. [Read the Obsidian investigation](skills/product-research/examples/obsidian.md).
@@ -47,6 +48,16 @@ The agent opens sources and researches the company, pricing, Reddit and forum di
 Try `/better Help me figure out why people abandon checkout`. You get a sharper research prompt and a way to check the answer. If you already have an investigation underway, try `/better We only looked at completed orders`. The agent revises the brief and follows it within the scope you approved.
 
 This edition builds on Josh’s original idea. Sam added the cross-field research step, guidance for choosing methods and checks, and a 10x question adapted from Addy Osmani’s essay “Your Ambition is your Agent’s Bottleneck.” The skill uses its own wording and works on its own. [Josh’s original /better](https://gist.github.com/joshp123/a1443d30fa1b7c577e74882895cea61b).
+
+## Use ask
+
+Copy `skills/ask/scripts/routes.example.md` to `~/.config/ask/routes.md` and delete the targets you can't run. Then try it from a shell, with no model call yet:
+
+```sh
+python3 skills/ask/scripts/ask fast --dry-run "Summarize this log"
+```
+
+You get the resolved route and the exact command it would run. Drop `--dry-run` and pipe in text, such as `cat build.log | ask extract "List every error"`, and the first model on the route that answers wins. A limit error, timeout or empty answer moves on to the next one. Models get no tools unless you pass `--tools read` or `--tools write`. API keys come from your environment, and OpenRouter calls stop at a daily step until you approve more. The skill tells your agent when to use it, how to keep private text on local models, and to ask you before it passes `--approve-spend`. [Read the setup notes](skills/ask/SKILL.md).
 
 ## License
 

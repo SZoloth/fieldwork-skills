@@ -1,0 +1,842 @@
+#!/usr/bin/env -S python3 -I
+"""ask: send a task to the first model on its route that answers.
+
+  ask <task> "prompt"              route by task (see `ask routes`); no tools, one answer
+  ask <task> -f a.py -f b.md "q"   attach files as context
+  git diff | ask review            prompt or context on stdin
+  ask <task> --via codex:gpt-6-luna@low "q"   force one model (comma list = own fallback chain)
+  ask <task> --tools read "q"      agent may read/grep files under the current directory, multi-step
+  ask <task> --tools write "q"     agent may also edit files here; only codex can run commands.
+                                   A failed write attempt that changed files stops the chain.
+                                   Needs a git repo; pi is read-only. The change check can't
+                                   see gitignored files. In read mode codex and pi can read
+                                   outside the current directory.
+  ask <task> --full-context "q"    keep repo/MCP/skill context (default is lean)
+  ask <task> --dry-run "q"         print resolved route and argv as JSON
+  ask <task> --approve-spend "q"   approve another OpenRouter block once today's approved
+                                   amount ($10 steps) is spent; at a terminal ask prompts instead
+  ask routes                       show the routing table
+  ask models                       list model names per provider (agy live)
+  ask stats [days]                 calls, fallbacks, failures and callers from the log
+  ASK_CALLER=name ask ...          label the call in the log (scripts should set this)
+
+Routes live in ${XDG_CONFIG_HOME:-~/.config}/ask/routes.md (override with ASK_ROUTES) as lines like
+  ask review: codex:gpt-6.1-sol@medium, claude:sonnet@medium
+The first model that answers wins; a limit error, timeout or empty answer
+falls through to the next. Every call is logged (metadata only, never prompt text) to
+${XDG_STATE_HOME:-~/.local/state}/ask/calls.jsonl.
+"""
+import fcntl, glob, hashlib, io, json, os, re, select, signal, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+_ASK_DIR = os.path.dirname(os.path.realpath(__file__))
+ASK_HTTP = os.path.join(_ASK_DIR, "ask-http")
+ROUTES_FILE = os.environ.get("ASK_ROUTES") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "ask", "routes.md")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "ask")
+LOG = f"{STATE_DIR}/calls.jsonl"
+COOLDOWN = f"{STATE_DIR}/cooldown.json"
+SPEND = f"{STATE_DIR}/spend.json"
+# Spend step, not a hard stop: at each multiple the user approves another block (prompt or --approve-spend).
+OPENROUTER_DAILY_USD = float(os.environ.get("ASK_OPENROUTER_DAILY_USD", "10.00"))
+APPROVE_SPEND = {"flag": False}
+COST_RE = re.compile(r"ask-http cost: ([0-9.]+|unknown)")
+last_cost = {"usd": None}
+MODEL_RE = re.compile(r"ask-http model: (\S+)")
+last_model = {"name": None}
+RESET_RE = re.compile(r"Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+DEFAULT_ROUTE = ["claude:sonnet@low"]
+LOCAL_ONLY_TASKS = frozenset({"private", "private-deep"})
+LOCAL_ONLY_PROVIDERS = frozenset({"ollama"})
+TOOL_MODES = ("none", "read", "write")
+TOOL_PROVIDERS = ("claude", "codex", "agy", "pi", "grok")
+# pi has no edit sandbox outside the cwd, so it reads but never writes.
+WRITE_PROVIDERS = ("claude", "codex", "agy", "grok")
+CLAUDE_TOOLS = {"none": "", "read": "Read,Grep,Glob", "write": "Read,Grep,Glob,Edit,Write"}
+PI_TOOLS = {"read": "read,grep,find,ls"}
+# Grok Build. `--tools ""` leaves every built-in tool on, so no-tools mode removes each by name.
+# `--deny MCPTool` blocks every MCP call (MCP servers stay listed), and the env switches stop
+# Grok loading Claude's and Cursor's hooks, skills, rules and MCP servers. Write mode never gets
+# the shell tool and runs under the custom `ask-write` sandbox profile in ~/.grok/sandbox.toml
+# (extends `workspace`: writes to the cwd and temp dirs). Grok runs a built-in profile unconfined
+# when it can't apply it, but refuses to start when a named custom profile is missing or can't be
+# applied, so write mode fails closed.
+GROK_ALL_TOOLS = (
+    "run_terminal_command,read_file,search_replace,list_dir,grep,kill_command_or_subagent,todo_write,"
+    "get_command_or_subagent_output,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,"
+    "use_tool,workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_gen,image_edit,"
+    "image_to_video,reference_to_video,write"
+)
+GROK_TOOLS = {"read": "read_file,list_dir,grep", "write": "read_file,list_dir,grep,search_replace,write"}
+GROK_ENV = [
+    f"GROK_{vendor}_{cell}_ENABLED=false"
+    for vendor in ("CLAUDE", "CURSOR")
+    for cell in ("AGENTS", "HOOKS", "MCPS", "RULES", "SKILLS")
+]
+CODEX_OFF = ("image_generation", "multi_agent", "goals", "memories", "sleep_tool", "browser_use",
+             "browser_use_external", "computer_use", "in_app_browser")
+STATIC_MODELS = {
+    "claude": ["opus", "sonnet"],
+    "codex": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"],
+    "pi": ["openai-codex/gpt-6-luna", "(pi --list-models for more)"],
+    "poolside": ["laguna-s", "laguna-xs"],
+    "grok": ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
+    # pi also takes OpenRouter models as pi:openrouter/<slug>.
+    "openrouter": [
+        "z-ai/glm-5.3",
+        "moonshotai/kimi-k3.1-pro",
+        "deepseek/deepseek-v4-pro-0813",
+        "qwen/qwen3.8-max-0902",
+    ],
+    "nvidia": ["<any slug>"],
+    # Effort goes after the model: model@low.
+    "anthropic": ["claude-sonnet-5-5", "claude-opus-5-5"],
+    "openai": ["gpt-6-luna", "gpt-6.1-sol"],
+    "ollama": ["<any model you have pulled>"],
+}
+TIMEOUT = int(os.environ.get("ASK_TIMEOUT", "600"))
+LOCAL_HTTP_PROVIDERS = ("ollama",)
+# Each HTTP provider reads its key from this environment variable. Keys are never stored by ask.
+HTTP_KEYS = {"nvidia": "NVIDIA_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+             "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+LIMIT_RE = re.compile(
+    r"hit your .{0,20}limit|usage limit|rate.?limit|quota|RESOURCE_EXHAUSTED|429|IneligibleTier",
+    re.I,
+)
+REFUSAL_RE = re.compile(
+    r"reasoning_extraction|stop_reason.{0,12}refusal|content filtering policy|"
+    r"reverse engineering or duplicating model outputs|violate anthropic'?s terms of service",
+    re.I,
+)
+# A short exit-0 answer that reads like a limit notice; a bare "quota" or "429" in an answer is fine.
+# shortcut: a heuristic for limit notices printed on stdout with exit 0. Matched at the start
+# only, so most explanations of rate limits pass; one that leads with "Rate-limited ..." still
+# falls through to the next model, which costs one extra call, not the answer.
+LIMIT_TEXT_RE = re.compile(
+    r"\W*(?:(?:api )?error:?\s*)?(?:you(?:['’]ve| have) )?"
+    r"(?:hit your .{0,20}limit|(?:\w+ ){0,3}usage limit|rate.?limit(?:ed| exceeded| reached)"
+    r"|quota (?:exceeded|reached)|RESOURCE_EXHAUSTED|IneligibleTier|(?:http )?429 too many requests)",
+    re.I,
+)
+LOGIN_RE = re.compile(r"Not logged in", re.I)
+INTENT_ONLY_RE = re.compile(
+    r"I(?:(?:['’]ll| will) (?:check|review|inspect|analyze|look at)"
+    r"|(?: am|['’]m) (?:checking|reviewing|inspecting|analyzing|looking at))"
+    r"\b[^.!?\n:;,]*[.!]?",
+    re.I,
+)
+STRIP_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "OPENAI_API_KEY",
+    "CLAUDECODE",
+)
+LEAN_SYSTEM_PROMPT = "You are a precise assistant. Follow the output format exactly."
+# useG1Credits false: past its plan quota agy fails and ask falls through, instead of spending
+# AI credits.
+AGY_SAFE_SETTINGS = '{"useG1Credits":false,"toolPermission":"strict","allowNonWorkspaceAccess":false}'
+# Without "strict", headless agy auto-allows reads and auto-denies writes and shell;
+# --mode=accept-edits then allows edits only.
+AGY_TOOL_SETTINGS = '{"useG1Credits":false,"allowNonWorkspaceAccess":false}'
+POOLSIDE_ALIASES = {
+    "s": "poolside/laguna-s-2.1",
+    "xs": "poolside/laguna-xs-2.1",
+    "laguna-s": "poolside/laguna-s-2.1",
+    "laguna-xs": "poolside/laguna-xs-2.1",
+}
+
+
+def clean_env():
+    """Environment for CLI children: provider credentials are removed so claude and codex use the
+    logged-in subscription. HTTP providers get their own key back through call()."""
+    env = dict(os.environ)
+    for k in (*STRIP_ENV_KEYS, *HTTP_KEYS.values()):
+        env.pop(k, None)
+    return env
+
+
+def routes():
+    table = {}
+    if not os.path.exists(ROUTES_FILE):
+        return table
+    with open(ROUTES_FILE, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = re.match(r"\s*ask ([\w-]+):\s*(.+)", line)
+            if m:
+                table[m.group(1)] = [v.strip() for v in m.group(2).split(",") if v.strip()]
+    return table
+
+
+def codex_week_used():
+    files = sorted(glob.glob(f"{HOME}/.codex/sessions/**/*.jsonl", recursive=True), key=os.path.getmtime)[-3:]
+    for f in reversed(files):
+        with open(f, errors="ignore") as fh:
+            lines = fh.readlines()
+        for line in reversed(lines):
+            if '"rate_limits"' in line:
+                try:
+                    rl = (json.loads(line).get("payload") or {}).get("rate_limits") or {}
+                    for slot in ("primary", "secondary"):
+                        window = rl.get(slot) or {}
+                        used = window.get("used_percent")
+                        reset = window.get("resets_at")
+                        if (window.get("window_minutes") == 10080
+                                and type(used) in (int, float) and 0 <= used <= 100
+                                and type(reset) in (int, float) and reset > time.time()):
+                            return used
+                except (ValueError, AttributeError, TypeError):
+                    continue
+    return None
+
+
+def parse_model_effort(spec, default_model=""):
+    if not spec:
+        return default_model, ""
+    name, _, effort = spec.partition("@")
+    return (name or default_model), effort
+
+
+def command(target, prompt, cwd, full_context=False, make_tempfile=True, tools="none", solo=False):
+    provider, _, spec = target.partition(":")
+    if provider == "claude":
+        model, effort = parse_model_effort(spec, "sonnet")
+        cmd = ["claude", "-p", "--model", model, "--no-session-persistence"]
+        if effort:
+            cmd += ["--effort", effort]
+        cmd += ["--tools", CLAUDE_TOOLS[tools]]
+        if tools == "write":
+            cmd += ["--permission-mode", "acceptEdits"]
+        if not full_context:
+            cmd += [
+                "--strict-mcp-config",
+                "--mcp-config",
+                '{"mcpServers":{}}',
+                "--disable-slash-commands",
+                "--setting-sources",
+                "",
+                "--system-prompt",
+                LEAN_SYSTEM_PROMPT,
+            ]
+        return cmd, prompt, None
+    if provider == "codex":
+        model, effort = parse_model_effort(spec, "")
+        if make_tempfile:
+            fd, out = tempfile.mkstemp(prefix="ask-", suffix=".md")
+            os.close(fd)
+        else:
+            out = "/tmp/ask-dry-run.md"
+        sandbox = "workspace-write" if tools == "write" else "read-only"
+        cmd = ["codex", "exec", "-s", sandbox, "--skip-git-repo-check", "--ephemeral", "-o", out]
+        # Checked live on codex exec, 2026-12-04: without these, "no tools" still exposed code-mode
+        # exec, web search, image generation, subagents and every ChatGPT connector (mail, chat,
+        # drive...). Read and write keep the shell; full-context read/write keeps MCP, apps and config.
+        for feature in CODEX_OFF:
+            cmd += ["--disable", feature]
+        cmd += ["-c", 'web_search="disabled"', "-c", "agents.enabled=false"]
+        if tools == "none" or not full_context:
+            # MCP servers live in the user's config.toml, and `-c mcp_servers={}` merges instead of
+            # replacing, so skip that file (sign-in still works); plugins bring the rest.
+            # Skipping config.toml also drops its shell_environment_policy, and codex's default
+            # passes the caller's whole environment (keys included) to model-run shell commands.
+            cmd += ["--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin", "--ignore-user-config",
+                    "-c", 'shell_environment_policy.inherit="core"']
+        if tools == "none":
+            cmd += ["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "code_mode_host"]
+        if not full_context:
+            cmd += [
+                "-c",
+                "project_doc_max_bytes=0",
+                "--disable",
+                "skill_search",
+                "-c",
+                "skills.include_instructions=false",
+            ]
+        if model:
+            cmd += ["-m", model]
+        if effort:
+            cmd += ["-c", f'model_reasoning_effort="{effort}"']
+        return cmd + ["-"], prompt, (out if make_tempfile else None)
+    if provider == "agy":
+        model, _ = parse_model_effort(spec, "")
+        cmd = ["agy"] + (["--mode=accept-edits"] if tools == "write" else []) + [
+            "--disable-slash-commands",
+            # Toolless calls in a chain stop at 75s so the next model gets its turn; a lone
+            # forced model has no next turn, and Gemini High often needs 100-300s on long prose.
+            f"--print-timeout={TIMEOUT - 15 if tools != 'none' or solo else 75}s",
+            f"--settings={AGY_SAFE_SETTINGS if tools == 'none' else AGY_TOOL_SETTINGS}",
+        ]
+        if model:
+            cmd.append(f"--model={model}")
+        cmd += ["-p", prompt]
+        return cmd, None, None
+    if provider == "pi":
+        model, effort = parse_model_effort(spec, "openai-codex/gpt-6-luna")
+        cmd = [
+            "pi",
+            "--offline",
+            "--model",
+            model,
+            "--print",
+            "--no-session",
+        ]
+        cmd += ["--tools", PI_TOOLS[tools]] if tools != "none" else ["--no-tools"]
+        if effort:
+            cmd += ["--thinking", effort]
+        if not full_context:
+            cmd += [
+                "--no-extensions",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+            ]
+        cmd.append(prompt)
+        # pi waits on an open stdin forever; an empty string closes it.
+        return cmd, "", None
+    if provider == "poolside":
+        model, _ = parse_model_effort(spec, "poolside/laguna-s-2.1")
+        model = POOLSIDE_ALIASES.get(model, model)
+        cmd = ["poolside", "-m", model, prompt]
+        return cmd, None, None
+    if provider == "grok":
+        model, effort = parse_model_effort(spec, "grok-4.7")
+        cmd = ["env", *GROK_ENV, "grok", "-m", model, "--no-subagents", "--no-memory"]
+        cmd += ["--permission-mode", "acceptEdits" if tools == "write" else "plan"]
+        cmd += ["--deny", "MCPTool"]
+        if tools == "none":
+            cmd += ["--disallowed-tools", GROK_ALL_TOOLS]
+        else:
+            cmd += ["--tools", GROK_TOOLS[tools], "--sandbox", "ask-write" if tools == "write" else "read-only"]
+        if effort:
+            cmd += ["--reasoning-effort", effort]
+        if not full_context:
+            cmd += ["--disable-web-search", "--system-prompt-override", LEAN_SYSTEM_PROMPT]
+        cmd += ["-p", prompt]
+        return cmd, None, None
+    if provider in LOCAL_HTTP_PROVIDERS or provider in HTTP_KEYS:
+        # Prompt on stdin, key from the environment (call() hands the child its own provider's key).
+        return [ASK_HTTP, provider, spec], prompt, None
+    raise SystemExit(f"ask: unknown provider in {target!r}")
+
+
+def bucket(target):
+    # Antigravity meters Gemini separately from Claude and GPT (one shared bucket).
+    if target.startswith("agy:"):
+        return "agy:gemini" if "gemini" in target else "agy:claude-gpt"
+    return target.split(":", 1)[0]
+
+
+def cooldowns():
+    try:
+        return json.load(open(COOLDOWN))
+    except (OSError, ValueError):
+        return {}
+
+
+def update_state(path, change):
+    """Read-modify-write a JSON state file. Parallel ask calls share these files, so the
+    update holds a lock and the write lands by rename; readers never see a partial file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        state = change(state)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+
+
+def note_reset(target, blob):
+    m = RESET_RE.search(blob)
+    if not m or not any(m.groups()):
+        return
+    h, mi, sec = (int(g or 0) for g in m.groups())
+    until = time.time() + h * 3600 + mi * 60 + sec
+
+    def change(state):
+        state = {k: v for k, v in state.items() if v > time.time()}
+        state[bucket(target)] = until
+        return state
+    update_state(COOLDOWN, change)
+
+
+def spend_today():
+    """Today's OpenRouter spend and the amount approved so far."""
+    today = time.strftime("%Y-%m-%d")
+    try:
+        with open(SPEND) as f:
+            state = json.load(f)
+        return float(state.get(today, 0.0)), float(state.get(f"approved:{today}", OPENROUTER_DAILY_USD))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0.0, OPENROUTER_DAILY_USD
+
+
+def approve_more(spent):
+    key = f"approved:{time.strftime('%Y-%m-%d')}"
+    # max: a slow yes must not shrink a bigger approval another caller recorded meanwhile.
+    update_state(SPEND, lambda state: {**state, key: max(float(state.get(key, 0.0)),
+                                                         round(spent + OPENROUTER_DAILY_USD, 2))})
+
+
+def open_tty():
+    # Read-only: text mode "r+" on a tty raises "not seekable".
+    return open("/dev/tty")
+
+
+def confirm_spend(spent, allowed):
+    """Yes from --approve-spend, or from the user at a terminal. Agents and scripts get no prompt."""
+    if APPROVE_SPEND["flag"]:
+        return True
+    if not sys.stderr.isatty():
+        return False
+    try:
+        tty = open_tty()
+    except OSError:
+        return False
+    with tty:
+        print(f"ask: OpenRouter spend today is ${spent:.2f} (approved ${allowed:.2f}). "
+              f"Approve another ${OPENROUTER_DAILY_USD:.2f}? [y/N] ", end="", file=sys.stderr, flush=True)
+        return tty.readline().strip().lower() in ("y", "yes")
+
+
+def as_text(x):
+    return x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+
+
+def settle_spend(target, err, failed=False):
+    """Record what an OpenRouter attempt cost, once. A known cost is added. When the request may
+    have been billed but the cost is unknown (ask-http said so, or the attempt failed or timed out
+    any other way), the rest of today's approved amount is counted, so the next paid call needs
+    approval. A missing key means nothing was sent."""
+    if not target.startswith("openrouter:"):
+        return None
+    m = COST_RE.search(err)
+    if m and m.group(1) != "unknown":
+        usd = float(m.group(1))
+        add_spend(usd)
+        return usd
+    if (m or failed) and "OPENROUTER_API_KEY not set" not in err:
+        spent, allowed = spend_today()
+        add_spend(max(allowed - spent, 0.0))
+    return None
+
+
+def add_spend(usd):
+    today = time.strftime("%Y-%m-%d")
+
+    def change(state):
+        state[today] = round(float(state.get(today, 0.0)) + usd, 6)
+        return state
+    update_state(SPEND, change)
+
+
+def caller():
+    """Who called ask: ASK_CALLER if set, else the kind of agent session, else the parent script."""
+    if os.environ.get("ASK_CALLER", "").strip():
+        return os.environ["ASK_CALLER"].strip()
+    if os.environ.get("CLAUDECODE"):
+        return "claude-code"
+    # The Codex plugin for Claude sets CODEX_COMPANION_*; only Codex itself sets the others.
+    if any(k.startswith("CODEX_") and not k.startswith("CODEX_COMPANION_") for k in os.environ):
+        return "codex"
+    try:
+        args = subprocess.run(["ps", "-o", "args=", "-p", str(os.getppid())],
+                              capture_output=True, text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    scripts = [a for a in args[1:] if a.endswith((".py", ".sh"))]
+    return os.path.basename(scripts[0] if scripts else args[0]) if args else "unknown"
+
+
+def tree_state(cwd):
+    """Fingerprint of the git working tree, or None outside a repo (writes can't be checked)."""
+    try:
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],
+                                cwd=cwd, capture_output=True, text=True, timeout=30)
+        if status.returncode:
+            return None
+        h = hashlib.sha256()
+        for args in (["git", "diff", "--binary"], ["git", "diff", "--cached", "--binary"]):
+            d = subprocess.run(args, cwd=cwd, capture_output=True, timeout=30)
+            if d.returncode:
+                return None
+            h.update(d.stdout)
+        listed = subprocess.run(["git", "ls-files", "-o", "--exclude-standard", "-z"], cwd=cwd,
+                                capture_output=True, timeout=30)
+        if listed.returncode:
+            return None
+        for name in sorted(listed.stdout.split(b"\0")):
+            path = os.path.join(cwd, os.fsdecode(name))
+            if name and os.path.islink(path):
+                h.update(b"L" + name + b"\0" + os.fsencode(os.readlink(path)))
+            elif name and os.path.isfile(path):
+                h.update(b"F" + name + b"\0")
+                with open(path, "rb") as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return status.stdout + h.hexdigest()
+
+
+def list_models():
+    print("agy (live):")
+    try:
+        r = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, env=clean_env())
+        names = [l.strip() for l in r.stdout.splitlines() if l.strip()] if not r.returncode else []
+    except (OSError, subprocess.SubprocessError):
+        names = []
+    for name in names or ["(agy models failed)"]:
+        print(f"  agy:{name}")
+    for provider, names in STATIC_MODELS.items():
+        tag = "  [tools]" if provider in TOOL_PROVIDERS else ""
+        print(f"{provider}:{tag}")
+        for name in names:
+            print(f"  {provider}:{name}")
+    print("agy: [tools]; claude and pi accept @low|@medium|@high, codex @low..@xhigh")
+
+
+def normalize_http_error(err):
+    """Extract a concise failure reason from ask-http stderr, skipping telemetry lines."""
+    for line in reversed(err.splitlines()):
+        line = line.strip()
+        if not line.startswith("ask-http:") or line.startswith(("ask-http cost:", "ask-http model:")):
+            continue
+        msg = line[len("ask-http:"):].strip()
+        m = re.match(r"answer from \S+\s+(?:was\s+)?(.+)$", msg)
+        return m.group(1) if m else msg
+    return ""
+
+
+def call(target, prompt, cwd, full_context=False, tools="none", solo=False):
+    last_cost["usd"] = None
+    last_model["name"] = None
+    env = clean_env()
+    key_var = HTTP_KEYS.get(target.split(":", 1)[0])
+    if key_var:
+        if not os.environ.get(key_var):
+            return None, f"{key_var} not set", 0
+        # Only this provider's key goes to ask-http; other providers' keys stay out of its environment.
+        env[key_var] = os.environ[key_var]
+    # shortcut: parallel calls all pass this check before any reports its cost, so the cap can be
+    # overshot by about one call's cost (<$0.10 seen) per parallel caller. Fine for one user.
+    if target.startswith("openrouter:"):
+        spent, allowed = spend_today()
+        if spent >= allowed:
+            if not confirm_spend(spent, allowed):
+                return None, (f"openrouter spend ${spent:.2f} reached the approved ${allowed:.2f}; "
+                              "ask the user, and only after their yes rerun with --approve-spend"), 0
+            approve_more(spent)
+            # One --approve-spend opens one block, not every later attempt in the chain.
+            APPROVE_SPEND["flag"] = False
+    until = cooldowns().get(bucket(target), 0)
+    if until > time.time():
+        return None, f"limit, resets in {int((until - time.time()) // 60)}m", 0
+    if target.startswith(("codex:", "pi:openai-codex/")):
+        weekly = codex_week_used()
+        if weekly is not None and weekly >= 85:
+            return None, "codex weekly quota at 85%+", 0
+    cmd, stdin, outfile = command(target, prompt, cwd, full_context=full_context, make_tempfile=True, tools=tools, solo=solo)
+    start = time.time()
+    p, finished = None, False
+    try:
+        # Own process group, so a timeout kills the agent's children (shells, MCP servers) too.
+        p = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            # agy treats a symlinked PWD (/var -> /private/var) as outside the workspace and denies writes.
+            env={**env, "PWD": os.path.realpath(cwd)},
+            start_new_session=True,
+        )
+        out, err = p.communicate(input=stdin, timeout=TIMEOUT)
+        finished = True
+    except subprocess.TimeoutExpired as timed_out:
+        # A metered call can be billed even when it times out; settle_spend counts it.
+        late_err = as_text(timed_out.stderr)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+            late_err += as_text(p.communicate(timeout=10)[1])
+            p = None  # killed and reaped; the cleanup below only removes the output file
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+        settle_spend(target, late_err, failed=True)
+        return None, "timeout", time.time() - start
+    except OSError as e:
+        # Missing binary, or argv too long for agy/pi/grok, which take the prompt as an argument.
+        return None, f"{cmd[0]} not installed" if isinstance(e, FileNotFoundError) else f"{cmd[0]}: {e.strerror or e}", 0
+    finally:
+        # Also runs when ask itself is interrupted (Ctrl-C, or SIGTERM via the handler in __main__).
+        # The leader may already be reaped while a grandchild still runs, so kill the group anyway.
+        if not finished:
+            if p is not None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if outfile and os.path.exists(outfile):
+                os.remove(outfile)
+    text = out
+    if outfile:
+        try:
+            with open(outfile, encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        finally:
+            if os.path.exists(outfile):
+                os.remove(outfile)
+    text = text.strip()
+    last_cost["usd"] = settle_spend(target, err, failed=bool(p.returncode))
+    served = MODEL_RE.search(err)
+    last_model["name"] = served.group(1) if served else None
+    blob = text[-400:] + err[-1500:]
+    stalled = len(text) < 300 and INTENT_ONLY_RE.fullmatch(text)
+    is_refusal = bool(REFUSAL_RE.search(blob)) and (p.returncode or len(text) < 500)
+    if p.returncode or not text or stalled or is_refusal or (len(text) < 300 and LIMIT_TEXT_RE.match(text)):
+        if LOGIN_RE.search(blob):
+            return None, "not logged in", time.time() - start
+        if is_refusal:
+            cat = re.search(r"(?:reasoning_extraction|frontier_llm|general_harms|\bcyber\b|\bbio\b)", blob, re.I)
+            m = cat or REFUSAL_RE.search(blob)
+            tag = m.group(0)[:48] if m else "policy"
+            return None, f"refusal ({tag})", time.time() - start
+        # An exit-0 answer may quote a limit message; only what a failing process printed sets a cooldown.
+        source = blob if p.returncode else err[-1500:]
+        if LIMIT_RE.search(source):
+            note_reset(target, source)
+        http_reason = normalize_http_error(err) if p.returncode else ""
+        reason = "limit" if LIMIT_RE.search(blob) else http_reason or (f"exit {p.returncode}" if p.returncode else "no real answer")
+        return None, reason, time.time() - start
+    return text, None, time.time() - start
+
+
+def read_stdin(wait):
+    """With a prompt argument, piped context is optional: an inherited stdin that never
+    closes (agent shells, subprocess callers) must not hang ask."""
+    try:
+        fd = sys.stdin.fileno()
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return sys.stdin.read()
+    if wait is None:
+        return sys.stdin.read()
+    chunks = []
+    while True:
+        if not select.select([fd], [], [], wait)[0]:
+            got = "some context then nothing" if chunks else "nothing"
+            print(f"ask: {got} on stdin for {wait}s; going on without waiting for more "
+                  "(pass </dev/null to skip the wait)", file=sys.stderr)
+            break
+        chunk = os.read(fd, 1 << 16)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def log(entry):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def stats(days):
+    cutoff = time.time() - days * 86400
+    rows = [json.loads(l) for l in open(LOG, encoding="utf-8", errors="ignore") if l.strip()] if os.path.exists(LOG) else []
+    rows = [r for r in rows if r.get("ts", 0) >= cutoff]
+    print(f"{len(rows)} calls in {days} days")
+    by = {}
+    for r in rows:
+        k = (r.get("task", "unknown"), r.get("answered_by") or "FAILED")
+        by.setdefault(k, [0, 0.0, 0])
+        by[k][0] += 1
+        by[k][1] += r.get("secs", 0.0)
+        by[k][2] += len(r.get("skipped", []))
+    for (task, model), (n, secs, skips) in sorted(by.items()):
+        print(f"  {task:12s} {model:34s} {n:4d} calls  {secs / n:6.1f}s avg  {skips} fallbacks")
+    callers = {}
+    for r in rows:
+        k = r.get("caller", "unlogged")
+        callers[k] = callers.get(k, 0) + 1
+    if callers:
+        print("by caller")
+        for k, n in sorted(callers.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:34s} {n:4d} calls")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "routes":
+        for task, chain in routes().items():
+            print(f"{task:12s} {' -> '.join(chain)}")
+        return 0
+    if argv[0] == "stats":
+        stats(int(argv[1]) if len(argv) > 1 else 14)
+        return 0
+    if argv[0] == "models":
+        list_models()
+        return 0
+    if argv[0].startswith("-"):
+        raise SystemExit("ask: task name comes first: ask <task> [flags] prompt")
+    task, rest = argv[0], argv[1:]
+    files, via, words = [], None, []
+    full_context = False
+    dry_run = False
+    tools = "none"
+    i = 0
+    while i < len(rest):
+        if rest[i] in ("-f", "--via", "--tools") and i + 1 >= len(rest):
+            raise SystemExit(f"ask: {rest[i]} needs a value")
+        if rest[i] == "-f":
+            files.append(rest[i + 1]); i += 2
+        elif rest[i] == "--via":
+            via = rest[i + 1]; i += 2
+        elif rest[i] == "--tools":
+            tools = rest[i + 1]; i += 2
+        elif rest[i] == "--full-context":
+            full_context = True; i += 1
+        elif rest[i] == "--dry-run":
+            dry_run = True; i += 1
+        elif rest[i] == "--approve-spend":
+            APPROVE_SPEND["flag"] = True; i += 1
+        else:
+            words.append(rest[i]); i += 1
+    if tools not in TOOL_MODES:
+        raise SystemExit("ask: --tools must be none|read|write")
+    parts = [" ".join(words)] if words else []
+    if not sys.stdin.isatty():
+        piped = read_stdin(wait=5 if words else None)
+        if piped.strip():
+            parts.append(piped)
+    for f in files:
+        parts.append(f"FILE: {f}\n```\n{open(f, errors='ignore').read()}\n```")
+    prompt = "\n\n".join(parts).strip()
+    if not prompt:
+        raise SystemExit("ask: no prompt")
+    if via is not None:
+        # An empty pin must fail, not fall back to the open route: pins keep private data on one provider.
+        chain = [t.strip() for t in via.split(",") if t.strip()]
+        if not chain:
+            raise SystemExit("ask: --via is empty")
+    elif task in LOCAL_ONLY_TASKS:
+        # Local-only tasks fail closed: never fall back to DEFAULT_ROUTE (cloud Claude) if the routes file is missing.
+        chain = routes().get(task)
+        if not chain:
+            raise SystemExit(f"ask: local-only task '{task}' has no configured local route in {ROUTES_FILE}")
+    else:
+        chain = routes().get(task, DEFAULT_ROUTE)
+    if task in LOCAL_ONLY_TASKS:
+        # A signed-in Ollama daemon also serves cloud models (names ending in "cloud"), so those are not local.
+        bad = [t for t in chain if t.split(":", 1)[0] not in LOCAL_ONLY_PROVIDERS
+               or t.partition("@")[0].endswith("cloud")]
+        if bad:
+            raise SystemExit(f"ask: local-only task '{task}' refuses non-local target(s): {', '.join(bad)}")
+    skipped = []
+    if tools != "none":
+        skipped = [f"{t}: no tools" for t in chain if t.split(":")[0] not in TOOL_PROVIDERS]
+        chain = [t for t in chain if t.split(":")[0] in TOOL_PROVIDERS]
+        if not chain:
+            raise SystemExit("ask: no model on this route can use tools; pass --via claude:sonnet or codex:...")
+    if tools == "write":
+        skipped += [f"{t}: no write" for t in chain if t.split(":")[0] not in WRITE_PROVIDERS]
+        chain = [t for t in chain if t.split(":")[0] in WRITE_PROVIDERS]
+        if not chain:
+            raise SystemExit("ask: no model on this route can edit files; pass --via claude:sonnet or codex:...")
+    if dry_run:
+        plan = []
+        for target in chain:
+            cmd, stdin_data, _ = command(
+                target, prompt, os.getcwd(), full_context=full_context, make_tempfile=False, tools=tools,
+                solo=len(chain) == 1,
+            )
+            plan.append(
+                {
+                    "target": target,
+                    "argv": cmd,
+                    "stdin_chars": len(stdin_data) if stdin_data is not None else 0,
+                }
+            )
+        print(json.dumps({"task": task, "full_context": full_context, "tools": tools, "chain": plan}, indent=2))
+        return 0
+    who = caller()
+    cwd = os.getcwd()
+    before = tree_state(cwd) if tools == "write" else None
+    if tools == "write" and before is None:
+        raise SystemExit("ask: --tools write needs a git repo so failed edits can be detected")
+    attempts = []
+    for target in chain:
+        text, why, secs = call(target, prompt, cwd, full_context=full_context, tools=tools, solo=len(chain) == 1)
+        attempt = {"target": target, "ok": bool(text), "secs": round(secs, 1)}
+        if last_model["name"]:
+            attempt["served_model"] = last_model["name"]
+        if last_cost["usd"] is not None:
+            attempt["cost_usd"] = last_cost["usd"]
+        if not text:
+            attempt["reason"] = why
+        attempts.append(attempt)
+        if text:
+            log(
+                dict(
+                    ts=time.time(),
+                    task=task,
+                    caller=who,
+                    answered_by=target,
+                    secs=round(secs, 1),
+                    skipped=skipped,
+                    attempts=attempts,
+                    chars=len(prompt),
+                    lean=not full_context,
+                    tools=tools,
+                    # The key's name, never its value, so audits can credit the key this call spent.
+                    **({"key_name": HTTP_KEYS[p]} if (p := target.split(":", 1)[0]) in HTTP_KEYS else {}),
+                    **({"cost_usd": last_cost["usd"]} if last_cost["usd"] is not None else {}),
+                    **({"served_model": last_model["name"]} if last_model["name"] else {}),
+                )
+            )
+            print(text)
+            return 0
+        label = f"{target} ({last_model['name']})" if last_model["name"] else target
+        skipped.append(f"{label}: {why}")
+        if tools == "write" and before != tree_state(cwd):
+            # A failed writer may have left half an edit; another model editing on top would compound it.
+            log(dict(ts=time.time(), task=task, caller=who, answered_by=None, secs=0,
+                     skipped=skipped, attempts=attempts, chars=len(prompt), lean=not full_context, tools=tools))
+            print(f"ask: {label} failed ({why}) and the files may have changed; stopping. Check git diff.",
+                  file=sys.stderr)
+            return 1
+        print(f"ask: {label} failed ({why}), trying next", file=sys.stderr)
+    log(
+        dict(
+            ts=time.time(),
+            task=task,
+            caller=who,
+            answered_by=None,
+            secs=0,
+            skipped=skipped,
+            attempts=attempts,
+            chars=len(prompt),
+            lean=not full_context,
+            tools=tools,
+        )
+    )
+    print("ask: every model failed: " + "; ".join(skipped), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
