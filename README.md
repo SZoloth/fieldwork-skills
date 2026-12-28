@@ -1,13 +1,28 @@
 # Fieldwork skills
 
+Four skills from [Primitives](https://primitives.szoloth.com), small, finished tools for you and your agents. They work in Claude Code and Codex.
+
 - **finish** carries an agreed task through verification at its destination.
 - **product-research** takes a company name, gathers public company and customer evidence, compares alternatives, and writes a sourced product and market dossier.
 - **ask** sends a bounded prompt, a pile of files or a long log to another model, with a fallback chain, a tool mode and a spend gate, so you don't read it all into your own context.
-- **better** improves a new prompt or revisits ongoing work using expert practice, primary evidence, concrete methods, independent checks and lessons from other fields. For plans, it also asks what a 10x version would take.
+- **better** turns a rough request into a sharper brief, with a way to check the answer. It also works on something already underway. For plans, it also asks what a 10x version would take.
 
 ## Install in one project
 
-From the unpacked release directory, set `project` to an existing project you own. Run these commands in a POSIX shell for Codex. For Claude Code, change `.agents/skills` to `.claude/skills`.
+Run this in your project and choose the skills and agents you want. It needs Node and uses the [skills](https://github.com/vercel-labs/skills) installer.
+
+```sh
+npx skills add SZoloth/fieldwork-skills
+```
+
+To copy them by hand instead, get the files first:
+
+```sh
+git clone https://github.com/SZoloth/fieldwork-skills
+cd fieldwork-skills
+```
+
+Then set `project` to your project's folder and run this. It installs for Codex. For Claude Code, change `.agents/skills` to `.claude/skills`.
 
 ```sh
 project=/path/to/your/project
@@ -57,7 +72,7 @@ Copy `skills/ask/scripts/routes.example.md` to `~/.config/ask/routes.md` and del
 python3 skills/ask/scripts/ask fast --dry-run "Summarize this log"
 ```
 
-You get the resolved route and the exact command it would run. Drop `--dry-run` and pipe in text, such as `cat build.log | ask extract "List every error"`, and the first model on the route that answers wins. A limit error, timeout or empty answer moves on to the next one. Models get no tools unless you pass `--tools read` or `--tools write`. API keys come from your environment, and OpenRouter calls stop at a daily step until you approve more. The skill tells your agent when to use it, how to keep private text on local models, and to ask you before it passes `--approve-spend`. [Read the setup notes](skills/ask/SKILL.md).
+You get the resolved route and the exact command it would run. Drop `--dry-run` and pipe in text, such as `cat build.log | python3 skills/ask/scripts/ask extract "List every error"`, and the first model on the route that answers wins. A limit error, timeout or empty answer moves on to the next one. Models get no tools unless you pass `--tools read` or `--tools write`. API keys come from your environment, and OpenRouter calls stop at a daily spending limit until you approve more. The skill tells your agent when to use it, how to keep private text on local models, and to ask you before it passes `--approve-spend`. [Read the setup notes](skills/ask/SKILL.md).
 
 ## License
 
