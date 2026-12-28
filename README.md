@@ -1,6 +1,6 @@
 # Fieldwork skills
 
-Four skills from [Primitives](https://primitives.szoloth.com), small, finished tools for you and your agents. They work in Claude Code and Codex.
+Four skills from [Primitives](https://primitives.szoloth.com), small, modular tools for you and your agents. They work in Claude Code and Codex.
 
 - **finish** carries an agreed task through verification at its destination.
 - **product-research** takes a company name, gathers public company and customer evidence, compares alternatives, and writes a sourced product and market dossier.
